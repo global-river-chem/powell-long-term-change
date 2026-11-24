@@ -5,11 +5,14 @@ library(tidyr)
 library(purrr)
 library(lubridate)
 
+# directory for accessing WRTDS results
+(path_2 <- scicomptools::wd_loc(local = FALSE, remote_path = file.path('/', "home", "shares", "lter-si", "WRTDS","WRTDS Results_2025")))
+
 # ============================================================
 # SETTINGS
 # ============================================================
-window_length     <- 15  # length of the period, in years
-min_years_sampled <- 12  # minimum sampled years required within that period
+window_length     <- 20   # length of the period, in years
+min_years_sampled <- 17  # minimum sampled years required within that period
 max_gap_years     <- 2   # longest allowed gap between consecutive sampled
 # years within the window (e.g. 3 = no more than
 # 3 years in a row with no sample)
@@ -30,13 +33,18 @@ raw <- data.frame(
   ))
 )
 
+# Annual data - generalized flow normalization 
+annual_dat <- read.csv(file.path(path_2, "Full_Results_WRTDS_annual.csv"))
+kalman_dat <- read.csv(file.path(path_2, "Full_Results_WRTDS_kalman_annual.csv"))
+
+
 raw <- annual_dat %>% 
   # used to select streams that had 20 year records for Si, N and P
   #filter(Stream_Name %in% long_dat$Stream_Name) %>% 
   mutate(chemical = case_when(chemical == "NO3" ~ "NO3",
                               chemical == "NOx" ~ "NO3", 
                               .default = chemical)) %>% 
-  filter(chemical == "P") %>%
+  filter(chemical == "DSi") %>%
   select(Stream_Name,Year,Conc_mgL) %>% 
   rename(site_id = Stream_Name,
          year = Year)
@@ -143,6 +151,8 @@ print(best_windows %>% select(window_start, window_end, n_qualifying))
 
 # View the qualifying sites for the (first) best window:
 best_windows$qualifying_sites[[1]]
+
+site_list <- best_windows$qualifying_sites[[1]]
 
 
 # ============================================================
