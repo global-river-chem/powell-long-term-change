@@ -20,6 +20,27 @@ library(googlesheets4)
 # directory for accessing WRTDS results
 (path_2 <- scicomptools::wd_loc(local = FALSE, remote_path = file.path('/', "home", "shares", "lter-si", "WRTDS","WRTDS Results_2025")))
 
+
+# functions --------------------------------------------------------
+
+modified_sens.slope <- function(x, ...) {
+  result <- sens.slope(x, ...)
+  tibble(
+    p.value = result$p.value,
+    statistic = result$statistic,
+    estimates = result$estimates[1],
+    low.conf = result$conf.int[1],
+    high.conf = result$conf.int[2])
+}
+
+modified_mk_test <- function(x, ...) {
+  result <- mk.test(x, ...)
+  tibble(
+    p.value = result$p.value,
+    statistic = result$statistic,
+    estimates = result$estimates[1])
+}
+
 # Data import -------------------------------------------------------------
 
 ## Reference table
@@ -41,14 +62,8 @@ trend <- drive_download(file=trend_folder$id, path = file.path(path, "Full_Resul
 trend_dat <- read_csv(trend$local_path)
 
 ## spatial data - rewrote to just save locally, not to server
-spatial_link<- "https://drive.google.com/file/d/1mwpcPdxjPVSyempGG9-9yECSdHxdxhoh/view?usp=drive_link"
+spatial_link<- "https://drive.google.com/file/d/1y0S8TxJv1HlIii3IASd85ILZ-MTOFjHu/view?usp=drive_link"
 spatial_dat <- drive_download(as_id(spatial_link), path = tempfile(fileext = ".csv")) %>%
-  pull(local_path) %>%
-  read_csv()
-
-## Coastal sites - rewrote to just save locally, not to server
-coast_link <- "https://drive.google.com/file/d/1vXj5Wq5pG6nc9Awy29W1qPWGGyD6QOS0/view?usp=drive_link"
-coast_dat <- drive_download(as_id(coast_link), path = tempfile(fileext = ".csv")) %>%
   pull(local_path) %>%
   read_csv()
 
@@ -59,10 +74,64 @@ coast_dat <- drive_download(as_id(coast_link), path = tempfile(fileext = ".csv")
 #cluster_dat<-read_csv(cluster$local_path)
 
 
-# sites select ------------------------------------------------------------
+# clean & prep data -------------------------------------------------------
+
+# desired chemicals
+chems <- c("NO3","NOx","P","DSi")
+
+# if needed later
+lter_list <- spatial_dat %>% 
+  select(LTER,Stream_Name)
+
+# clean annual data
+annual_dat_v1 <- annual_dat %>% 
+  mutate(chemical = case_when(chemical == "NOx"|chemical == "NO3"~ "NO3",
+                            .default = chemical)) %>% 
+  filter(chemical %in% chems)
+  
+# clean monthly data
+month_dat_v1 <- month_dat %>% 
+  mutate(chemical = case_when(chemical == "NOx"|chemical == "NO3"~ "NO3",
+                              .default = chemical)) %>% 
+  filter(chemical %in% chems)
+
+
+# land cover data
+spatial_dat_lc <- spatial_dat %>% 
+  select(Stream_Name,Latitude,Longitude,Site_Flag,contains("lc"),-rock_volcanic) %>% 
+  pivot_longer(lc_bare_1985:lc_wetland_marsh_2022,names_to="variable_year",values_to="value") %>% 
+  mutate(
+    variable_year = str_remove(variable_year, "^lc_"),
+    year = str_extract(variable_year, "[^_]+$"),
+    cover_type = str_remove(variable_year, "_[^_]+$"),
+    cover_type = str_replace_all(cover_type, "_", " ")) %>% 
+  select(-variable_year) %>% 
+  mutate(year = as.numeric(year))
+
+glimpse(spatial_dat_lc)
+
+# average land cover
+spatial_dat_lc_avg <- spatial_dat_lc %>% 
+  group_by(Stream_Name,cover_type) %>% 
+  summarise(major_land = mean(value,na.rm=T)) %>% 
+  pivot_wider(names_from="cover_type",values_from="major_land")
+
+# coast data 
+spatial_dat_coast <- spatial_dat %>% 
+  select(Stream_Name,Latitude,Longitude,drains_to_ocean,coast_status,outlet_dist_km,ocean_dist_km) %>% 
+  filter(drains_to_ocean == "TRUE" & ocean_dist_km <300)
+
+annual_dat_coast <- spatial_dat_coast %>% 
+  inner_join(annual_dat_v1, by="Stream_Name")
+
+
+# select coastal sites  ------------------------------------------------------------
+
+# check for long records for main solutes (ratios regenerated below)
+n_yrs <- 15
 
 # summarizing record lengths by stream and chemical
-duration_dat <- annual_dat %>% 
+duration_dat_coast <- annual_dat_coast %>% 
   # just a check to be sure all are still in reference table
   filter(Stream_Name %in% ref_dat$Stream_Name) %>% 
   # only select needed columns
@@ -72,18 +141,10 @@ duration_dat <- annual_dat %>%
             max_year = max(Year),
             duration = (max_year - min_year)+1)
 
-# check for long records for main solutes (ratios regenerated below)
-chems <- c("NO3","NOx","P","DSi")
-n_yrs <- 20
-
-# select sites that have at least a 15 year record
-duration_dat_wide <- duration_dat %>% 
-  filter(chemical %in% chems) %>% 
+# select sites that have at least a n_yrs year record
+duration_dat_wide_coast <- duration_dat_coast %>% 
   select(-min_year,-max_year) %>%
   select(Stream_Name,chemical, duration,LTER) %>% 
-  # combine NOx and NO3 as single variable (NO3)
-  mutate(chemical = case_when(chemical == "NOx"|chemical == "NO3"~ "NO3",
-                              .default = chemical)) %>% 
   # These had duplicate nitrate data (NOx and NO3) as identified by code below. 
   filter(!(Stream_Name == "MURRAY RIVER DOWNSTREAM YARRAWONGA WEIR" & chemical == "NO3"& duration == 17)) %>% 
   filter(!(Stream_Name == "BARWON RIVER AT MUNGINDI" & chemical == "NO3"& duration == 4)) %>% 
@@ -109,6 +170,92 @@ duration_dat_wide <- duration_dat %>%
                               .default = NA))
 
 ## check for "hidden duplicates" 
+duration_dat_wide_coast %>%
+  # Group by the columns you are using to reshape the data
+  group_by(Stream_Name) %>% 
+  # Filter for groups that have more than one row
+  filter(n() > 1) %>% 
+  ungroup()
+
+
+yes_summary_coast <- duration_dat_wide_coast %>%
+  ungroup() %>% 
+  select(long_si:long_all) %>% 
+  summarise(across(starts_with("long_"), ~sum(. == "yes", na.rm = TRUE))) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "column",
+    values_to = "yes_count"
+  )
+
+yes_summary_coast
+
+long_streams_coast <- duration_dat_wide_coast %>% 
+  filter(long_si == "yes") %>% 
+  distinct(Stream_Name)
+
+## Select sites for analysis
+# all long term data - either selected here or from "find period overlaps"
+annual_dat_coast <- annual_dat_v1 %>% 
+  filter(Stream_Name %in% long_streams_coast$Stream_Name)
+
+annual_dat_coast %>% 
+  filter(chemical == "DSi") %>%
+  filter(FNConc_mgL <40) %>% 
+  ggplot(aes(Year,FNConc_mgL,col=Stream_Name))+
+  geom_point()+
+  theme_minimal()+
+  theme(legend.position="none",
+        axis.text.x=element_text(angle=90))+
+  geom_smooth(method="loess",se=FALSE)+
+  facet_grid(LTER~.)+
+  scale_y_continuous(breaks=seq(1970,2025,20))+
+  ylab("Flow-normalized DSi (mg/L)")
+
+# select long-term sites (all) ------------------------------------------------
+# check for long records for main solutes (ratios regenerated below)
+n_yrs <- 15
+
+# summarizing record lengths by stream and chemical
+duration_dat <- annual_dat_v1 %>% 
+  # just a check to be sure all are still in reference table
+  filter(Stream_Name %in% ref_dat$Stream_Name) %>% 
+  # only select needed columns
+  select(LTER,Stream_Name,Year,chemical,Conc_mgL) %>% 
+  group_by(Stream_Name,chemical,LTER) %>% 
+  summarise(min_year = min(Year),
+            max_year = max(Year),
+            duration = (max_year - min_year)+1)
+
+# select sites that have at least a n_yrs year record
+duration_dat_wide<- duration_dat %>% 
+  select(-min_year,-max_year) %>%
+  select(Stream_Name,chemical, duration,LTER) %>% 
+  # These had duplicate nitrate data (NOx and NO3) as identified by code below. 
+  filter(!(Stream_Name == "MURRAY RIVER DOWNSTREAM YARRAWONGA WEIR" & chemical == "NO3"& duration == 17)) %>% 
+  filter(!(Stream_Name == "BARWON RIVER AT MUNGINDI" & chemical == "NO3"& duration == 4)) %>% 
+  filter(!(Stream_Name == "DARLING RIVER AT MENINDEE UPSTREAM WEIR 32" & chemical == "NO3"& duration == 13)) %>% 
+  pivot_wider(names_from = "chemical", values_from="duration") %>% 
+  mutate(long_si = case_when(DSi>=n_yrs ~ "yes",
+                             DSi<n_yrs ~ "no", 
+                             .default = NA),
+         long_n = case_when(NO3 >= n_yrs ~ "yes",
+                            NO3 < n_yrs ~ "no", 
+                            .default = NA),
+         long_p = case_when(P >=n_yrs ~ "yes",
+                            P <n_yrs ~ "no", 
+                            .default = NA),
+         long_si_n = case_when(DSi >= n_yrs & NO3 >= n_yrs ~ "yes", 
+                               DSi < n_yrs | NO3 < n_yrs ~ "no", 
+                               .default = NA),
+         long_si_p = case_when(DSi >= n_yrs &  P >=n_yrs ~ "yes", 
+                               DSi < n_yrs |  P < n_yrs ~ "no", 
+                               .default = NA),
+         long_all = case_when(DSi >= n_yrs & NO3 >= n_yrs & P >=n_yrs ~ "yes", 
+                              DSi < n_yrs | NO3 < n_yrs | P < n_yrs ~ "no", 
+                              .default = NA))
+
+## check for "hidden duplicates" 
 duration_dat_wide %>%
   # Group by the columns you are using to reshape the data
   group_by(Stream_Name) %>% 
@@ -116,203 +263,245 @@ duration_dat_wide %>%
   filter(n() > 1) %>% 
   ungroup()
 
-## look at results - number of streams with chemical records
-nrow(filter(duration_dat_wide, long_all == "yes"))
-nrow(filter(duration_dat_wide, long_si == "yes"))
-nrow(filter(duration_dat_wide, long_n == "yes"))
-nrow(filter(duration_dat_wide, long_p == "yes"))
-nrow(filter(duration_dat_wide, long_si_n == "yes"))
-nrow(filter(duration_dat_wide, long_si_p == "yes"))
+yes_summary <- duration_dat_wide %>%
+  ungroup() %>% 
+  select(long_si:long_all) %>% 
+  summarise(across(starts_with("long_"), ~sum(. == "yes", na.rm = TRUE))) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "column",
+    values_to = "yes_count"
+  )
 
-long_dat <- duration_dat_wide %>% 
-  filter(long_all == "yes") %>% 
+yes_summary
+
+long_streams_all <- duration_dat_wide %>% 
+  filter(long_si == "yes") %>% 
   distinct(Stream_Name)
 
+# from period overlaps
+long_streams_shared <- site_list
 
-# list of sites with at least a 10 year record
-annual_dat_coast_long <- annual_dat_coast %>% 
-  group_by(Stream_Name,chemical) %>% 
-  summarise(max_year = max(Year),
-            min_year = min(Year),
-            duration = (max_year - min_year)+1) %>% 
-  filter(duration >= 15) %>% 
-  distinct(Stream_Name)
+## Select sites for analysis
+# all long term data - either selected here or from "find period overlaps"
+annual_dat_all <- annual_dat_v1 %>% 
+  filter(Stream_Name %in% long_streams_all$Stream_Name) 
 
-
-## Select data records
-# annual data with long-term coastal records selected
-annual_dat_coast_v2 <- annual_dat_coast %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN" & chemical != "Si:P") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
-  filter(Stream_Name %in% annual_dat_coast_long$Stream_Name)
-
-# all long term data
-annual_dat_long <- annual_dat %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN" & chemical != "Si:P") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>%  
-  filter(Stream_Name %in% long$Stream_Name)
+month_dat_all <- month_dat_v1 %>% 
+  filter(Stream_Name %in% long_streams_all$Stream_Name)
 
 
-# set land cover groupings ------------------------------------------------
+annual_dat_all %>% 
+  filter(chemical == "DSi") %>%
+  filter(FNConc_mgL <40) %>% 
+  ggplot(aes(Year,FNConc_mgL,col=Stream_Name))+
+  geom_point()+
+  theme_minimal()+
+  theme(legend.position="none",
+        axis.text.x=element_text(angle=90))+
+  geom_smooth(method="loess",se=FALSE)+
+  facet_grid(LTER~.)+
+  scale_y_continuous(breaks=seq(1970,2025,20))+
+  ylab("Flow-normalized DSi (mg/L)")
 
+month_dat_all %>% 
+  filter(chemical == "DSi") %>%
+  filter(FNConc_mgL <40) %>% 
+  ggplot(aes(Month,FNConc_mgL,col=Stream_Name))+
+  geom_point()+
+  theme(legend.position="none")
 
+# check land cover groupings ------------------------------------------------
 
 # checking land cover groupings
-annual_dat_long_land <- annual_dat_long %>% 
-  filter(chemical == "DSi") %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA)) %>% 
-  distinct(Stream_Name,land_group) %>% 
-  group_by(land_group) %>% 
-  summarise(n=n())
+annual_dat_all_land <- annual_dat_all %>% 
+  left_join(spatial_dat_lc_avg, by="Stream_Name") %>% 
+  mutate(land_group = case_when(impervious < 0.03 & crop <0.65 ~ "less impacted",
+                                impervious > 0.03 & crop <0.65 ~ "urban", 
+                                impervious < 0.03 & crop >0.65 ~ "agricultural",
+                                impervious > 0.03 & crop > 0.65 ~ "mixed", 
+                                .default = NA))
   
+head(annual_dat_all_land)
 
 
 
-# Sen slope estimates --------------------------------------------------------
-
-modified_sens.slope <- function(x, ...) {
-  result <- sens.slope(x, ...)
-  tibble(
-    p.value = result$p.value,
-    statistic = result$statistic,
-    estimates = result$estimates[1],
-    low.conf = result$conf.int[1],
-    high.conf = result$conf.int[2])
-}
-
-modified_mk_test <- function(x, ...) {
-  result <- mk.test(x, ...)
-  tibble(
-    p.value = result$p.value,
-    statistic = result$statistic,
-    estimates = result$estimates[1])
-}
-
-# Analyze trends  ----------------------------------------------------------
+# Analyze annual trends  ----------------------------------------------------------
 
 ## CONCENTRATION
-conc_slope <- annual_dat_coast_v2 %>% 
+conc_mk <- annual_dat_all %>% 
   filter(!is.na(FNConc_uM)) %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_sens.slope(.x$FNConc_uM))
-
-conc_mk <- annual_dat_coast_v2 %>% 
-  filter(!is.na(FNConc_uM)) %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
   group_by(Stream_Name,chemical) %>%
   group_modify(~ modified_mk_test(.x$FNConc_uM)) %>% 
-  mutate(variable = rep("FNConc"))
+  mutate(metric = rep("FNConc"))
+
+conc_slope <- annual_dat_all %>% 
+  filter(!is.na(FNConc_uM)) %>% 
+  group_by(Stream_Name,chemical) %>%
+  group_modify(~ modified_sens.slope(.x$FNConc_uM)) %>% 
+  mutate(metric = rep("FNConc"))
 
 ## YIELD
-yield_slope <- annual_dat_coast_v2 %>% 
-  filter(!is.na(FNYield_10_6kmol_yr_km2)) %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_sens.slope(.x$FNYield_10_6kmol_yr_km2)) 
-
-yield_mk <- annual_dat_coast_v2 %>% 
+yield_mk <- annual_dat_all %>% 
   filter(!is.na(FNYield_10_6kmol_yr_km2)) %>% 
   group_by(Stream_Name,chemical) %>%
   group_modify(~ modified_mk_test(.x$FNYield_10_6kmol_yr_km2)) %>% 
-  mutate(variable = rep("FNYield"))
+  mutate(metric = rep("FNYield"))
+
+yield_slope <- annual_dat_all %>% 
+  filter(!is.na(FNYield_10_6kmol_yr_km2)) %>% 
+  group_by(Stream_Name,chemical) %>%
+  group_modify(~ modified_sens.slope(.x$FNYield_10_6kmol_yr_km2)) %>% 
+  mutate(metric = rep("FNYield"))
 
 
 ## DISCHARGE
-dis_slope <- annual_dat_coast_v2 %>% 
+dis_mk <- annual_dat_all %>% 
+  filter(chemical == "DSi") %>% 
+  filter(!is.na(Discharge_cms)) %>% 
+  group_by(Stream_Name) %>%
+  group_modify(~ modified_mk_test(.x$Discharge_cms)) %>% 
+  mutate(chemical = rep("Q")) %>% 
+  mutate(metric = "Discharge")
+
+dis_slope <- annual_dat_all %>% 
   filter(chemical == "DSi") %>% 
   filter(!is.na(Discharge_cms)) %>% 
   group_by(Stream_Name) %>%
   group_modify(~ modified_sens.slope(.x$Discharge_cms)) %>% 
-  mutate(variable = rep("Discharge"))
+  mutate(chemical = rep("Q")) %>% 
+  mutate(metric = "Discharge")
 
+mk <- rbind(conc_mk,yield_mk,dis_mk) 
+colnames(mk) <- c("Stream_Name","chemical","mk.p.value","mk.statistics","mk.estimate","metric")
+head(mk)
 
-## RATIOS 
-## need to adjust Si:N to be Si:NO3 because of DIN issue
+sen <- rbind(conc_slope,yield_slope,dis_slope)
+colnames(sen) <- c("Stream_Name","chemical","sen.p.value","sen.statistics","sen.estimate","sen.low.conf","sen.high.conf","metric")
+head(sen)
+
+mk_sen <- mk %>% 
+  left_join(sen,by=c("Stream_Name","chemical","metric"))
+
+head(mk_sen)
+
+# significant site-chemical-metric
+mk_sen_sig <- mk_sen %>% 
+  filter(mk.p.value <= 0.05 & sen.p.value<0.05) %>% 
+  distinct(Stream_Name,chemical,metric)
+
+# calculate annual trends in ratios ----------------------------------------------
 
 # Calculating ratios
-ratio_trend_dat <- annual_dat_coast_v2 %>% 
-  select(LTER,Stream_Name,Year,chemical,FNConc_uM) %>% 
-  filter(chemical == "NO3"|chemical == "DSi"|chemical == "NOx"|chemical == "P"|chemical == "Si:P") %>% 
-  ## Calculate DIN (DIN = NOx <or> NO3 + NH4)
+ratios_dat <- annual_dat_all %>% 
+  select(LTER,Stream_Name,Year,chemical,FNConc_uM,FNYield_10_6kmol_yr_km2) %>% 
   # Handle "duplicate" values for sites that break across a year so have two values for one year
-  dplyr::group_by(LTER, Stream_Name, chemical, Year) %>%
-  dplyr::summarize(response_values = mean(FNConc_uM, na.rm = TRUE)) %>%
+  pivot_longer(FNConc_uM:FNYield_10_6kmol_yr_km2, names_to="metric",values_to="value") %>% 
+  dplyr::group_by(LTER, Stream_Name, chemical, Year,metric) %>%
+  dplyr::summarize(response_values = mean(value, na.rm = TRUE)) %>%
   dplyr::ungroup() %>% 
-  dplyr::mutate(chemical = dplyr::case_when(
-    ### NOx is preferred for calculating DIN because it is NO3 + NOx
-    chemical == "NOx" | chemical == "NO3" ~ "NO3x",
-    .default = chemical)) %>% 
   tidyr::pivot_wider(names_from = chemical,
                      values_from = response_values,
                      values_fn = mean) %>% 
   ## Calculate ratios
-  dplyr::mutate(Si_NO3x = ifelse(test = (!is.na(DSi) & !is.na(NO3x)),
-                                 yes = (DSi / NO3x), no = NA)) %>% 
+  dplyr::mutate(Si_NO3x = ifelse(test = (!is.na(DSi) & !is.na(NO3)),
+                                 yes = (DSi / NO3), no = NA)) %>% 
   dplyr::mutate(Si_P = ifelse(test = (!is.na(DSi) & !is.na(P)),
                                  yes = (DSi / P), no = NA)) %>% 
-  pivot_longer(cols = DSi:Si_P,names_to = "chemical", values_to = "FNConc_uM")
-
+  pivot_longer(cols = DSi:Si_P,names_to = "chemical", values_to = "value")
 
 # look at trends in ratios
-conc_ratio_slope <- ratio_trend_dat %>% 
-  filter(!is.na(FNConc_uM)) %>% 
-  filter(chemical == "Si_NO3x"|chemical == "Si_P"|chemical == "Si:P") %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_sens.slope(.x$FNConc_uM))
+ratio_slope <- ratios_dat %>% 
+  filter(!is.na(value)) %>% 
+  group_by(Stream_Name,chemical,metric) %>%
+  group_modify(~ modified_sens.slope(.x$value)) %>% 
+  select(Stream_Name,chemical,p.value,statistic,estimates,low.conf,high.conf,metric)
 
-conc_ratio_mk <- ratio_trend_dat %>% 
-  filter(!is.na(FNConc_uM)) %>% 
-  filter(chemical == "Si_NO3x") %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_mk_test(.x$FNConc_uM))
+colnames(ratio_slope) <- c("Stream_Name","chemical","sen.p.value","sen.statistics","sen.estimate","sen.low.conf","sen.high.conf","metric")
 
-# Ratios of YIELD
-ratio_trend_dat_yield <- annual_dat_coast_v2 %>% 
-  select(LTER,Stream_Name,Year,chemical,FNYield_10_6kmol_yr_km2) %>% 
-  filter(chemical == "NO3"|chemical == "DSi"|chemical == "NOx"|chemical == "P") %>% 
-  ## Calculate DIN (DIN = NOx <or> NO3 + NH4)
-  # Handle "duplicate" values for sites that break across a year so have two values for one year
-  dplyr::group_by(LTER, Stream_Name, chemical, Year) %>%
-  dplyr::summarize(response_values = mean(FNYield_10_6kmol_yr_km2, na.rm = TRUE)) %>%
-  dplyr::ungroup() %>% 
-  dplyr::mutate(chemical = dplyr::case_when(
-    ### NOx is preferred for calculating DIN because it is NO3 + NOx
-    chemical == "NOx" | chemical == "NO3" ~ "NO3x",
-    .default = chemical)) %>% 
-  tidyr::pivot_wider(names_from = chemical,
-                     values_from = response_values,
-                     values_fn = mean) %>% 
-  ## Calculate ratios
-  dplyr::mutate(Si_NO3x = ifelse(test = (!is.na(DSi) & !is.na(NO3x)),
-                                 yes = (DSi / NO3x), no = NA)) %>% 
-  dplyr::mutate(Si_P = ifelse(test = (!is.na(DSi) & !is.na(P)),
-                              yes = (DSi / P), no = NA)) %>% 
-  pivot_longer(cols = DSi:Si_P,names_to = "chemical", values_to = "FNYield_10_6kmol_yr_km2")
+ratio_mk <- ratios_dat %>% 
+  filter(!is.na(value)) %>% 
+  group_by(Stream_Name,chemical,metric) %>%
+  group_modify(~ modified_mk_test(.x$value)) %>% 
+  select(Stream_Name,chemical,p.value,statistic,estimates,metric)
 
-yield_ratio_slope <- ratio_trend_dat_yield %>% 
-  filter(!is.na(FNYield_10_6kmol_yr_km2)) %>% 
-  filter(chemical == "Si_NO3x"|chemical == "Si_P") %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_sens.slope(.x$FNYield_10_6kmol_yr_km2))
+colnames(ratio_mk) <- c("Stream_Name","chemical","mk.p.value","mk.statistics","mk.estimate","metric")
 
-yield_ratio_mk <- ratio_trend_dat_yield %>% 
-  filter(!is.na(FNYield_10_6kmol_yr_km2)) %>% 
-  filter(chemical == "Si_NO3x") %>% 
-  group_by(Stream_Name,chemical) %>%
-  group_modify(~ modified_mk_test(.x$FNYield_10_6kmol_yr_km2))
+mk_v2 <- rbind(mk, ratio_mk) 
+sen_v2 <- rbind(sen,ratio_slope)
+
+mk_sen_v2 <- mk_v2 %>% 
+  left_join(sen_v2,by=c("Stream_Name","chemical","metric"))
 
 
-# export slope values -----------------------------------------------------
+# summarize direction of annual trends------------------------------------------------
+
+all_change <- mk_sen_v2 %>% 
+  mutate(change = case_when(mk.p.value < 0.05 & sen.estimate > 0 ~ "increase",
+                            mk.p.value < 0.05 & sen.estimate < 0 ~ "decrease",
+                            mk.p.value >= 0.05 ~ "no change")) %>% 
+  left_join(spatial_dat_lc_avg, by=c("Stream_Name")) %>% 
+  mutate(land_group = case_when(impervious < 0.03 & crop <0.65 ~ "less impacted",
+                                impervious > 0.03 & crop <0.65 ~ "urban", 
+                                impervious < 0.03 & crop >0.65 ~ "agricultural",
+                                impervious > 0.03 & crop >0.65 ~ "mixed", 
+                                .default = NA))
+
+glimpse(all_change)
+
+
+# plot annual trends -------------------------------------------------------------
+
+all_change %>% 
+  filter(metric != "Discharge") %>% 
+  mutate(metric = case_when(metric == "FNYield_10_6kmol_yr_km2" ~ "FNYield",
+                            metric == "FNConc_uM" ~ "FNConc",
+                            .default=metric)) %>% 
+  group_by(chemical,metric,change,land_group) %>% 
+  summarise(n=n()) %>% 
+  filter(land_group != "NA") %>% 
+  ggplot(aes(land_group,n))+
+  geom_col(position="fill",aes(fill=change))+
+  facet_grid(metric~chemical)+
+  scale_fill_viridis(discrete=TRUE)+
+  theme(axis.text.x=element_text(angle=90))+
+  ylab("Proportion of sites")+xlab("")
+
+all_change %>% 
+  filter(Stream_Name %in% long_streams_coast$Stream_Name) %>% 
+  filter(change != "no change") %>% 
+  filter(abs(sen.estimate)<5) %>% 
+  mutate(metric = case_when(metric == "FNYield_10_6kmol_yr_km2" ~ "FNYield",
+                            metric == "FNConc_uM" ~ "FNConc",
+                            .default=metric)) %>% 
+  filter(metric != "Discharge") %>% 
+  filter(metric=="FNConc") %>%
+  #filter(chemical == "Si_P") %>% 
+  #filter(chemical != "Si_NO3x"&chemical != "Si_P") %>% 
+  filter(land_group != "NA") %>% 
+  ggplot(aes(chemical,sen.estimate))+
+  geom_boxplot()+
+  geom_jitter(aes(col=chemical),alpha=0.15)+
+  geom_hline(yintercept=0)+
+  #facet_grid(~chemical,scales="free_y")+
+  theme_minimal()+
+  theme(legend.position="none",
+        axis.text.x=element_text(angle=90))+
+  scale_fill_viridis(discrete=TRUE)+
+  ylab("Sen Slope")+xlab("")+
+  ggtitle("coastal sites")
+
+annual_dat_all_land %>% 
+  filter(chemical == "NO3") %>% 
+  
+  ggplot(aes(Year,Conc_mgL,col=Stream_Name))+
+  #geom_point()+
+  geom_line(aes(Year,FNConc_mgL))+
+  facet_wrap(~land_group, scales="free_y")+
+  theme(legend.position="none")
+
+
+# export annual slope values -----------------------------------------------------
 
 # bind datasets together for export
 # concentration slopes
@@ -350,135 +539,175 @@ googledrive::drive_upload(path = tidy_dest, overwrite = T,
                           media = file.path(path,
                                             "yield_slopes_export.csv"))
 
+# Analyze Seasonal trends ---------------------------------------------------------
 
-# summarize direction of trends --------------------------------------------------------
+## CONCENTRATION
+conc_mk_month <- month_dat_all %>% 
+  filter(!is.na(FNConc_uM)) %>% 
+  group_by(Stream_Name,Month,chemical) %>%
+  group_modify(~ modified_mk_test(.x$FNConc_uM)) %>% 
+  mutate(metric = rep("FNConc"))
 
-# concentration of Si, N, and P - identified human impact vs not
-conc_change <- conc_slope %>% 
-  mutate(change = case_when(p.value < 0.05 & estimates > 0 ~ "increase",
-                            p.value < 0.05 & estimates < 0 ~ "decrease",
-                            p.value >= 0.05 ~ "no change")) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
+conc_slope_month <- month_dat_all %>% 
+  filter(!is.na(FNConc_uM)) %>% 
+  group_by(Stream_Name,Month,chemical) %>%
+  group_modify(~ modified_sens.slope(.x$FNConc_uM)) %>% 
+  mutate(metric = rep("FNConc"))
+
+## YIELD
+yield_mk_month <- month_dat_all %>% 
+  filter(!is.na(FNYield_kmol_day_km2)) %>% 
+  group_by(Stream_Name,Month,chemical) %>%
+  group_modify(~ modified_mk_test(.x$FNYield_kmol_day_km2)) %>% 
+  mutate(metric = rep("FNYield"))
+
+yield_slope_month <- month_dat_all %>% 
+  filter(!is.na(FNYield_kmol_day_km2)) %>% 
+  group_by(Stream_Name,Month, chemical) %>%
+  group_modify(~ modified_sens.slope(.x$FNYield_kmol_day_km2)) %>% 
+  mutate(metric = rep("FNYield"))
+
+
+## DISCHARGE
+dis_mk_month <- month_dat_all %>% 
+  filter(chemical == "DSi") %>% 
+  filter(!is.na(Discharge_cms)) %>% 
+  group_by(Stream_Name,Month) %>%
+  group_modify(~ modified_mk_test(.x$Discharge_cms)) %>% 
+  mutate(chemical = rep("Q")) %>% 
+  mutate(metric = "Discharge")
+
+dis_slope_month <- month_dat_all %>% 
+  filter(chemical == "DSi") %>% 
+  filter(!is.na(Discharge_cms)) %>% 
+  group_by(Stream_Name,Month) %>%
+  group_modify(~ modified_sens.slope(.x$Discharge_cms)) %>% 
+  mutate(chemical = rep("Q")) %>% 
+  mutate(metric = "Discharge")
+
+mk_month <- rbind(conc_mk_month,yield_mk_month,dis_mk_month) 
+colnames(mk_month) <- c("Stream_Name","Month","chemical","mk.p.value","mk.statistics","mk.estimate","metric")
+head(mk_month)
+
+sen_month <- rbind(conc_slope_month,yield_slope_month,dis_slope_month)
+colnames(sen_month) <- c("Stream_Name","Month","chemical","sen.p.value","sen.statistics","sen.estimate","sen.low.conf","sen.high.conf","metric")
+head(sen_month)
+
+mk_sen_month <- mk %>% 
+  left_join(sen,by=c("Stream_Name","chemical","metric"))
+
+head(mk_sen_month)
+
+# significant site-chemical-metric
+mk_sen_sig <- mk_sen %>% 
+  filter(mk.p.value <= 0.05 & sen.p.value<0.05) %>% 
+  distinct(Stream_Name,chemical,metric)
+
+# calculate monthly trends in ratios ----------------------------------------------
+
+# Calculating monthly ratios
+ratios_dat_month <- month_dat_all %>% 
+  select(LTER,Stream_Name,Year,Month,chemical,FNConc_uM,FNYield_kmol_day_km2) %>% 
+  # Handle "duplicate" values for sites that break across a year so have two values for one year
+  pivot_longer(FNConc_uM:FNYield_kmol_day_km2, names_to="metric",values_to="value") %>% 
+  dplyr::group_by(LTER, Stream_Name, chemical, Year,Month,metric) %>%
+  dplyr::summarize(response_values = mean(value, na.rm = TRUE)) %>%
+  dplyr::ungroup() %>% 
+  tidyr::pivot_wider(names_from = chemical,
+                     values_from = response_values,
+                     values_fn = mean) %>% 
+  ## Calculate ratios
+  dplyr::mutate(Si_NO3x = ifelse(test = (!is.na(DSi) & !is.na(NO3)),
+                                 yes = (DSi / NO3), no = NA)) %>% 
+  dplyr::mutate(Si_P = ifelse(test = (!is.na(DSi) & !is.na(P)),
+                              yes = (DSi / P), no = NA)) %>% 
+  pivot_longer(cols = DSi:Si_P,names_to = "chemical", values_to = "value")
+
+# look at trends in ratios
+ratio_slope_month <- ratios_dat_month %>% 
+  filter(!is.na(value)) %>% 
+  group_by(Stream_Name,Month,chemical,metric) %>%
+  group_modify(~ modified_sens.slope(.x$value)) %>% 
+  select(Stream_Name,Month,chemical,p.value,statistic,estimates,low.conf,high.conf,metric)
+
+colnames(ratio_slope_month) <- c("Stream_Name","Month","chemical","sen.p.value","sen.statistics","sen.estimate","sen.low.conf","sen.high.conf","metric")
+
+ratio_mk_month <- ratios_dat_month %>% 
+  filter(!is.na(value)) %>% 
+  group_by(Stream_Name,Month,chemical,metric) %>%
+  group_modify(~ modified_mk_test(.x$value)) %>% 
+  select(Stream_Name,Month,chemical,p.value,statistic,estimates,metric)
+
+colnames(ratio_mk_month) <- c("Stream_Name","Month","chemical","mk.p.value","mk.statistics","mk.estimate","metric")
+
+mk_month_v2 <- rbind(mk_month, ratio_mk_month) 
+sen_month_v2 <- rbind(sen_month,ratio_slope_month)
+
+mk_sen_month_v2 <- mk_month_v2 %>% 
+  left_join(sen_month_v2,by=c("Stream_Name","Month","chemical","metric"))
+
+
+# summarize direction of monthly trends------------------------------------------------
+
+all_change_month <- mk_sen_month_v2 %>% 
+  mutate(change = case_when(mk.p.value < 0.05 & sen.estimate > 0 ~ "increase",
+                            mk.p.value < 0.05 & sen.estimate < 0 ~ "decrease",
+                            mk.p.value >= 0.05 ~ "no change")) %>% 
+  left_join(spatial_dat_lc_avg, by=c("Stream_Name")) %>% 
+  mutate(land_group = case_when(impervious < 0.03 & crop <0.65 ~ "less impacted",
+                                impervious > 0.03 & crop <0.65 ~ "urban", 
+                                impervious < 0.03 & crop >0.65 ~ "agricultural",
+                                impervious > 0.03 & crop >0.65 ~ "mixed", 
                                 .default = NA))
 
-# Yield of Si, N, and P
-yield_change <- yield_slope %>% 
-  mutate(change = case_when(p.value < 0.05 & estimates > 0 ~ "increase",
-                            p.value < 0.05 & estimates < 0 ~ "decrease",
-                            p.value >= 0.05 ~ "no change")) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
+glimpse(all_change_month)
 
 
-# Discharge
-dis_change <- dis_slope %>% 
-  mutate(change = case_when(p.value < 0.05 & estimates > 0 ~ "increase",
-                            p.value < 0.05 & estimates < 0 ~ "decrease",
-                            p.value >= 0.05 ~ "no change")) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
+# plot monthly trends -------------------------------------------------------------
+
+## proportion of sites
+all_change_month %>% 
+  filter(change != "no change") %>% 
+  mutate(metric = case_when(metric == "FNYield_kmol_day_km2" ~ "FNYield",
+                            metric == "FNConc_uM" ~ "FNConc",
+                            .default=metric)) %>% 
+  filter(metric == "FNConc") %>% 
+  group_by(chemical,Month,metric,change,land_group) %>% 
+  summarise(n=n()) %>% 
+  filter(land_group != "NA") %>% 
+  ggplot(aes(as.factor(Month),n))+
+  geom_col(position="stack",aes(fill=change))+
+  facet_grid(land_group~chemical,scales="free")+
+  scale_fill_viridis(discrete=TRUE)+
+  theme(axis.text.x=element_text(angle=90))+
+  ylab("Number of sites")+xlab("")
 
 
-# Ratio of concentrations
-conc_ratio_change <- conc_ratio_slope %>% 
-  mutate(change = case_when(p.value < 0.05 & estimates > 0 ~ "increase",
-                            p.value < 0.05 & estimates < 0 ~ "decrease",
-                            p.value >= 0.05 ~ "no change")) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
-
-
-# Ratio of yields
-yield_ratio_change <- yield_ratio_slope %>% 
-  mutate(change = case_when(p.value < 0.05 & estimates > 0 ~ "increase",
-                            p.value < 0.05 & estimates < 0 ~ "decrease",
-                            p.value >= 0.05 ~ "no change"))  %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
-
-
-
-## Concentration 
-
-conc_change_all <- bind_rows(conc_change,conc_ratio_change)
-
-conc.agr = aggregate(Stream_Name~chemical*change*land_group, FUN=length, data=conc_change_all)
-conc.agr1 = aggregate(Stream_Name~chemical*land_group, FUN=length, data=conc_change_all)
-conc.agr2 <- conc.agr %>% 
-  left_join(conc.agr1, by=c("chemical","land_group"))
-conc.agr2$prop.streams <-  conc.agr2$Stream_Name.x/conc.agr2$Stream_Name.y
-
-conc.agr2
-
-
-conc.agr2 %>% 
-  filter(chemical != "NH4") %>% 
-  ggplot(aes(x = land_group, y=prop.streams,fill=change))+
-  geom_bar(stat="identity")+
-  theme(axis.text.x=element_text(angle=0), legend.title=element_blank())+
-  xlab("")+ylab("Proportion of Sites")+ggtitle("Concentration")+
-  scale_fill_viridis(discrete=TRUE, option="magma")+
-  theme(legend.position="right")+
-  facet_wrap(~chemical, nrow=1)
-
-## Yield 
-yield_change_all <- bind_rows(yield_change,yield_ratio_change)
-
-
-yield.agr = aggregate(Stream_Name~chemical*change*land_group, FUN=length, data=yield_change_all)
-yield.agr1 = aggregate(Stream_Name~chemical*land_group, FUN=length, data=yield_change_all)
-yield.agr2 <- yield.agr %>% 
-  left_join(yield.agr1, by=c("chemical","land_group"))
-yield.agr2$prop.streams <-  yield.agr2$Stream_Name.x/yield.agr2$Stream_Name.y
-
-
-yield.agr2 %>% 
-  filter(chemical != "NH4") %>% 
-  ggplot(aes(x = land_group, y=prop.streams,fill=change))+
-  geom_bar(stat="identity")+
-  theme(axis.text.x=element_text(angle=0), legend.title=element_blank())+
-  xlab("")+ylab("Proportion of Sites")+
-  scale_fill_viridis(discrete=TRUE, option="magma")+
-  theme(legend.position="right")+
-  facet_wrap(~chemical, nrow=1)
-
-## Discharge
-dis.agr = aggregate(Stream_Name~cluster_name*change, FUN=length, data=dis_cluster)
-dis.agr1 = aggregate(Stream_Name~cluster_name, FUN=length, data=dis_cluster)
-dis.agr2 <- dis.agr %>% 
-  left_join(dis.agr1, by=c("cluster_name"))
-
-dis.agr2$prop.streams <-  dis.agr2$Stream_Name.x/dis.agr2$Stream_Name.y
-
-dis.agr2 %>% 
-  ggplot(aes(x = cluster_name, y=prop.streams,fill=change))+
-  geom_bar(stat="identity")+
-  theme(axis.text.x=element_text(angle=0), legend.title=element_blank())+
-  xlab("")+ylab("Proportion of Sites")+
-  scale_fill_viridis(discrete=TRUE, option="magma")+
-  theme(legend.position="right")+
-  ggtitle("Discharge")
-
+all_change_month %>% 
+  filter(change != "no change") %>% 
+  filter(chemical=="Si_P") %>% 
+  filter(abs(sen.estimate)<5) %>% 
+  mutate(metric = case_when(metric == "FNYield_kmol_day_km2" ~ "FNYield",
+                            metric == "FNConc_uM" ~ "FNConc",
+                            .default=metric)) %>% 
+  filter(metric == "FNConc") %>% 
+  filter(land_group != "NA") %>% 
+  ggplot(aes(as.factor(Month),abs(sen.estimate),col=as.factor(Month)))+
+  #geom_violin(alpha=0.4)+
+  geom_jitter(alpha=0.4)+
+  stat_summary(
+    fun = median,
+    geom = "point",
+    size = 2,
+    color = "black"
+  )+
+  geom_hline(yintercept=0)+
+  facet_wrap(~land_group,scales="free")+
+  scale_fill_viridis(discrete=TRUE)+
+  theme_bw()+
+  theme(axis.text.x=element_text(angle=90),
+        legend.position="none")+
+  ylab("Absolute value of Sen Slope")+xlab("")
 
 # EGRET trends ------------------------------------------------------------
 
@@ -751,105 +980,6 @@ n_trends %>%
   geom_boxplot()+
   geom_jitter()
 
-
-
-# Analyze Seasonal trends ---------------------------------------------------------
-
-
-# Si:N ratios of concentration
-ratio_trend_dat <- month_dat %>% 
-  select(LTER,Stream_Name,Year,Month,chemical,FNConc_uM) %>% 
-  filter(Stream_Name %in% long$Stream_Name) %>% 
-  filter(chemical == "NO3"|chemical == "DSi"|chemical == "NOx"|chemical == "P"|chemical == "Si:P") %>% 
-  ## Calculate DIN (DIN = NOx <or> NO3 + NH4)
-  # Handle "duplicate" values for sites that break across a year so have two values for one year
-  dplyr::group_by(LTER, Stream_Name, chemical, Month,Year) %>%
-  dplyr::summarize(response_values = mean(FNConc_uM, na.rm = TRUE)) %>%
-  dplyr::ungroup() %>% 
-  dplyr::mutate(chemical = dplyr::case_when(
-    ### NOx is preferred for calculating DIN because it is NO3 + NOx
-    chemical == "NOx" | chemical == "NO3" ~ "NO3x",
-    .default = chemical)) %>% 
-  tidyr::pivot_wider(names_from = chemical,
-                     values_from = response_values,
-                     values_fn = mean) %>% 
-  ## Calculate ratios
-  dplyr::mutate(Si_NO3x = ifelse(test = (!is.na(DSi) & !is.na(NO3x)),
-                                 yes = (DSi / NO3x), no = NA)) %>% 
-  dplyr::mutate(Si_P = ifelse(test = (!is.na(DSi) & !is.na(P)),
-                              yes = (DSi / P), no = NA)) %>% 
-  pivot_longer(cols = DSi:Si_P,names_to = "chemical", values_to = "FNConc_uM")
-
-## Concentration
-conc_slope <- month_dat %>% 
-  filter(Stream_Name %in% long$Stream_Name) %>% 
-  filter(!is.na(FNConc_uM)) %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
-  group_by(Stream_Name,chemical,Month) %>%
-  group_modify(~ modified_sens.slope(.x$FNConc_uM)) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
-
-conc_ratio_slope <- ratio_trend_dat %>% 
-  filter(Stream_Name %in% long$Stream_Name) %>% 
-  filter(!is.na(FNConc_uM)) %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
-  group_by(Stream_Name,chemical,Month) %>%
-  group_modify(~ modified_sens.slope(.x$FNConc_uM)) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))  
-
-yield_slope <- month_dat %>% 
-  filter(Stream_Name %in% long$Stream_Name) %>% 
-  filter(!is.na(FNYield_kmol_day_km2)) %>% 
-  filter(chemical != "Si:DIN" & chemical != "DIN") %>% 
-  mutate(chemical = case_when(chemical == "NO3"| chemical == "NOx" ~ "NO3", 
-                              .default = chemical)) %>% 
-  group_by(Stream_Name,chemical,Month) %>%
-  group_modify(~ modified_sens.slope(.x$FNYield_kmol_day_km2)) %>% 
-  left_join(spatial_dat, by="Stream_Name") %>% 
-  mutate(land_group = case_when(land_Impervious < 3 & land_Cropland <65 ~ "less impacted",
-                                land_Impervious > 3 & land_Cropland <65 ~ "urban", 
-                                land_Impervious < 3 & land_Cropland >65 ~ "agricultural",
-                                land_Impervious > 3 & land_Cropland > 65 ~ "mixed", 
-                                .default = NA))
-
-# plot by month
-
-conc_slope %>%
-  filter(estimates < 5 & estimates >-5) %>% 
-  filter(p.value <=0.05) %>%
-  filter(land_group != "NA") %>% 
-  filter(chemical != "NH4" & chemical != "Si:P") %>%
-  filter(chemical == "NO3") %>% 
-  ggplot(aes(as.factor(Month),estimates))+
-  geom_boxplot()+
-  geom_hline(yintercept = 0, lty=2)+
-  #geom_jitter(alpha=0.5)+
-  facet_wrap(~land_group, scales="free")
-
-conc_ratio_slope %>%
-  filter(estimates < 0.1 & estimates > -1) %>% 
-  filter(p.value <=0.05) %>% 
-  filter(land_group != "NA") %>% 
-  filter(chemical == "Si_NO3x") %>%
-  ggplot(aes(as.factor(Month),estimates))+
-  geom_boxplot()+
-  geom_hline(yintercept = 0, lty=2)+
-  #geom_jitter(alpha=0.5)+
-  facet_wrap(~land_group, scale="free")
 
 
 
