@@ -55,24 +55,11 @@ kalman_dat <- read.csv(file.path(path_2, "Full_Results_WRTDS_kalman_annual.csv")
 month_dat <- read.csv(file.path(path_2, "Full_Results_WRTDS_monthly.csv"))
 month_kalman_dat <- read.csv(file.path(path_2, "Full_Results_WRTDS_kalman_monthly.csv"))
 
-# Trend data
-trend_link <- "https://drive.google.com/file/d/1dHCrqcF1scgBnk3lSzVOg3RRZSLBlqSr/view?usp=drive_link"
-trend_folder <- drive_get(as_id(trend_link))
-trend <- drive_download(file=trend_folder$id, path = file.path(path, "Full_Results_WRTDS_trends.csv"), overwrite=T)
-trend_dat <- read_csv(trend$local_path)
-
 ## spatial data - rewrote to just save locally, not to server
 spatial_link<- "https://drive.google.com/file/d/1y0S8TxJv1HlIii3IASd85ILZ-MTOFjHu/view?usp=drive_link"
 spatial_dat <- drive_download(as_id(spatial_link), path = tempfile(fileext = ".csv")) %>%
   pull(local_path) %>%
   read_csv()
-
-## cluster data
-#cluster_link<-"https://drive.google.com/file/d/13_cncYkrEw4ZgSY15TGMjMVivs_sr9d5/view?usp=drive_link"
-#cluster_folder = drive_get(as_id(cluster_link))
-#cluster <- drive_download(file = cluster_folder$id, path = file.path(path,"Si_sites_cluster_eight.csv"), overwrite = T)
-#cluster_dat<-read_csv(cluster$local_path)
-
 
 # clean & prep data -------------------------------------------------------
 
@@ -95,6 +82,42 @@ month_dat_v1 <- month_dat %>%
                               .default = chemical)) %>% 
   filter(chemical %in% chems)
 
+chem_remove <- c("Si:P","DIN","Si:DIN")
+remove_si <- c("BILLABONG CREEK AT DARLOT")
+remove_n <- c("Barham","DOUGLAS AT WANES BLADES BRIDGE","Onyx River at Lake Vanda Weir","Q1","Q3")
+remove_p <- c("BURE AT HORSTEAD MILL")
+
+modify_si <-c("CHELMER AT RUSHES LOCK","DARLING RIVER AT BURTUNDY","DARLING RIVER AT MENINDEE UPSTREAM WEIR 32")
+modify_p <- c("S65E")
+
+# remove specifc stream-chemical combos or individual spurious flow-normalized values
+annual_dat_v2 <- annual_dat_v1 |> 
+  filter(!chemical %in% chem_remove) |> 
+  filter(!(Stream_Name %in% remove_si & chemical == "DSi")) |> 
+  filter(!(Stream_Name %in% remove_n & chemical == "NO3")) |> 
+  filter(!(Stream_Name %in% remove_p & chemical == "P")) |> 
+  filter(!(Stream_Name == "CHELMER AT RUSHES LOCK" & FNConc_mgL >8 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "DARLING RIVER AT BURTUNDY" & FNConc_mgL > 20 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "S65E" & FNConc_mgL > 40 & chemical == "P")) 
+
+kalman_dat_v2 <- kalman_dat |> 
+  filter(!chemical %in% chem_remove) |> 
+  filter(!(Stream_Name %in% remove_si & chemical == "DSi")) |> 
+  filter(!(Stream_Name %in% remove_n & chemical == "NO3")) |> 
+  filter(!(Stream_Name %in% remove_p & chemical == "P")) |> 
+  filter(!(Stream_Name == "CHELMER AT RUSHES LOCK" & FNConc_mgL >8 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "DARLING RIVER AT BURTUNDY" & FNConc_mgL > 20 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "S65E" & FNConc_mgL > 40 & chemical == "P")) 
+
+
+month_dat_v2 <- month_dat_v1 |> 
+  filter(!chemical %in% chem_remove) |> 
+  filter(!(Stream_Name %in% remove_si & chemical == "DSi")) |> 
+  filter(!(Stream_Name %in% remove_n & chemical == "NO3")) |> 
+  filter(!(Stream_Name %in% remove_p & chemical == "P")) |> 
+  filter(!(Stream_Name == "CHELMER AT RUSHES LOCK" & FNConc_mgL >8 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "DARLING RIVER AT BURTUNDY" & FNConc_mgL > 20 & chemical == "DSi")) |> 
+  filter(!(Stream_Name == "S65E" & FNConc_mgL > 40 & chemical == "P")) 
 
 # land cover data
 spatial_dat_lc <- spatial_dat %>% 
@@ -125,99 +148,12 @@ annual_dat_coast <- spatial_dat_coast %>%
   inner_join(annual_dat_v1, by="Stream_Name")
 
 
-# select coastal sites  ------------------------------------------------------------
-
-# check for long records for main solutes (ratios regenerated below)
-n_yrs <- 15
-
-# summarizing record lengths by stream and chemical
-duration_dat_coast <- annual_dat_coast %>% 
-  # just a check to be sure all are still in reference table
-  filter(Stream_Name %in% ref_dat$Stream_Name) %>% 
-  # only select needed columns
-  select(LTER,Stream_Name,Year,chemical,Conc_mgL) %>% 
-  group_by(Stream_Name,chemical,LTER) %>% 
-  summarise(min_year = min(Year),
-            max_year = max(Year),
-            duration = (max_year - min_year)+1)
-
-# select sites that have at least a n_yrs year record
-duration_dat_wide_coast <- duration_dat_coast %>% 
-  select(-min_year,-max_year) %>%
-  select(Stream_Name,chemical, duration,LTER) %>% 
-  # These had duplicate nitrate data (NOx and NO3) as identified by code below. 
-  filter(!(Stream_Name == "MURRAY RIVER DOWNSTREAM YARRAWONGA WEIR" & chemical == "NO3"& duration == 17)) %>% 
-  filter(!(Stream_Name == "BARWON RIVER AT MUNGINDI" & chemical == "NO3"& duration == 4)) %>% 
-  filter(!(Stream_Name == "DARLING RIVER AT MENINDEE UPSTREAM WEIR 32" & chemical == "NO3"& duration == 13)) %>% 
-  pivot_wider(names_from = "chemical", values_from="duration") %>% 
-  mutate(long_si = case_when(DSi>=n_yrs ~ "yes",
-                             DSi<n_yrs ~ "no", 
-                             .default = NA),
-         long_n = case_when(NO3 >= n_yrs ~ "yes",
-                             NO3 < n_yrs ~ "no", 
-                             .default = NA),
-         long_p = case_when(P >=n_yrs ~ "yes",
-                             P <n_yrs ~ "no", 
-                             .default = NA),
-         long_si_n = case_when(DSi >= n_yrs & NO3 >= n_yrs ~ "yes", 
-                              DSi < n_yrs | NO3 < n_yrs ~ "no", 
-                              .default = NA),
-         long_si_p = case_when(DSi >= n_yrs &  P >=n_yrs ~ "yes", 
-                              DSi < n_yrs |  P < n_yrs ~ "no", 
-                              .default = NA),
-         long_all = case_when(DSi >= n_yrs & NO3 >= n_yrs & P >=n_yrs ~ "yes", 
-                              DSi < n_yrs | NO3 < n_yrs | P < n_yrs ~ "no", 
-                              .default = NA))
-
-## check for "hidden duplicates" 
-duration_dat_wide_coast %>%
-  # Group by the columns you are using to reshape the data
-  group_by(Stream_Name) %>% 
-  # Filter for groups that have more than one row
-  filter(n() > 1) %>% 
-  ungroup()
-
-
-yes_summary_coast <- duration_dat_wide_coast %>%
-  ungroup() %>% 
-  select(long_si:long_all) %>% 
-  summarise(across(starts_with("long_"), ~sum(. == "yes", na.rm = TRUE))) %>%
-  pivot_longer(
-    cols = everything(),
-    names_to = "column",
-    values_to = "yes_count"
-  )
-
-yes_summary_coast
-
-long_streams_coast <- duration_dat_wide_coast %>% 
-  filter(long_si == "yes") %>% 
-  distinct(Stream_Name)
-
-## Select sites for analysis
-# all long term data - either selected here or from "find period overlaps"
-annual_dat_coast <- annual_dat_v1 %>% 
-  filter(Stream_Name %in% long_streams_coast$Stream_Name)
-
-annual_dat_coast %>% 
-  filter(chemical == "DSi") %>%
-  filter(FNConc_mgL <40) %>% 
-  ggplot(aes(Year,FNConc_mgL,col=Stream_Name))+
-  geom_point()+
-  theme_minimal()+
-  theme(legend.position="none",
-        axis.text.x=element_text(angle=90))+
-  geom_smooth(method="loess",se=FALSE)+
-  facet_grid(LTER~.)+
-  scale_y_continuous(breaks=seq(1970,2025,20))+
-  ylab("Flow-normalized DSi (mg/L)")
-
 # select long-term sites (all) ------------------------------------------------
 # check for long records for main solutes (ratios regenerated below)
 n_yrs <- 15
 
 # summarizing record lengths by stream and chemical
-duration_dat <- annual_dat_v1 %>% 
+duration_dat <- annual_dat_v2 %>% 
   # just a check to be sure all are still in reference table
   filter(Stream_Name %in% ref_dat$Stream_Name) %>% 
   # only select needed columns
@@ -284,10 +220,10 @@ long_streams_shared <- site_list
 
 ## Select sites for analysis
 # all long term data - either selected here or from "find period overlaps"
-annual_dat_all <- annual_dat_v1 %>% 
+annual_dat_all <- annual_dat_v2 %>% 
   filter(Stream_Name %in% long_streams_all$Stream_Name) 
 
-month_dat_all <- month_dat_v1 %>% 
+month_dat_all <- month_dat_v2 %>% 
   filter(Stream_Name %in% long_streams_all$Stream_Name)
 
 
@@ -385,11 +321,6 @@ mk_sen <- mk %>%
 
 head(mk_sen)
 
-# significant site-chemical-metric
-mk_sen_sig <- mk_sen %>% 
-  filter(mk.p.value <= 0.05 & sen.p.value<0.05) %>% 
-  distinct(Stream_Name,chemical,metric)
-
 # calculate annual trends in ratios ----------------------------------------------
 
 # Calculating ratios
@@ -427,6 +358,7 @@ ratio_mk <- ratios_dat %>%
 
 colnames(ratio_mk) <- c("Stream_Name","chemical","mk.p.value","mk.statistics","mk.estimate","metric")
 
+# concentrations, yields and ratios
 mk_v2 <- rbind(mk, ratio_mk) 
 sen_v2 <- rbind(sen,ratio_slope)
 
@@ -503,30 +435,18 @@ annual_dat_all_land %>%
 
 # export annual slope values -----------------------------------------------------
 
-# bind datasets together for export
-# concentration slopes
-
-conc_slopes_export <- conc_slope %>% 
-  filter(Stream_Name %in% annual_dat_long$Stream_Name) %>% 
-  bind_rows(conc_ratio_slope) %>% 
-  filter(chemical != "Si:P")
-
-yield_slopes_export <- yield_slope %>% 
-  filter(Stream_Name %in% annual_dat_coast_long$Stream_Name) %>% 
-  bind_rows(yield_ratio_slope) %>% 
-  filter(chemical != "Si:P")
 
 
-write.csv(x = conc_slopes_export, row.names = F, na = "",
+write.csv(x = all_change, row.names = F, na = "",
           file = file.path(path, 
-                           "conc_slopes_export.csv"))
+                           "mk_senslope_results.csv"))
 
 tidy_dest <- googledrive::as_id("https://drive.google.com/drive/u/1/folders/10HMZLr9TAf2asrprZMyyuiYlIesm4Jug")
 
 ## Export to it
 googledrive::drive_upload(path = tidy_dest, overwrite = T,
                           media = file.path(path,
-                                            "conc_slopes_export.csv"))
+                                            "mk_senslope_results.csv"))
 
 write.csv(x = yield_slopes_export, row.names = F, na = "",
           file = file.path(path, 
@@ -538,6 +458,97 @@ tidy_dest <- googledrive::as_id("https://drive.google.com/drive/u/1/folders/10HM
 googledrive::drive_upload(path = tidy_dest, overwrite = T,
                           media = file.path(path,
                                             "yield_slopes_export.csv"))
+
+
+
+
+# select coastal sites  ------------------------------------------------------------
+
+# check for long records for main solutes (ratios regenerated below)
+n_yrs <- 15
+
+# summarizing record lengths by stream and chemical
+duration_dat_coast <- annual_dat_coast %>% 
+  # just a check to be sure all are still in reference table
+  filter(Stream_Name %in% ref_dat$Stream_Name) %>% 
+  # only select needed columns
+  select(LTER,Stream_Name,Year,chemical,Conc_mgL) %>% 
+  group_by(Stream_Name,chemical,LTER) %>% 
+  summarise(min_year = min(Year),
+            max_year = max(Year),
+            duration = (max_year - min_year)+1)
+
+# select sites that have at least a n_yrs year record
+duration_dat_wide_coast <- duration_dat_coast %>% 
+  select(-min_year,-max_year) %>%
+  select(Stream_Name,chemical, duration,LTER) %>% 
+  # These had duplicate nitrate data (NOx and NO3) as identified by code below. 
+  filter(!(Stream_Name == "MURRAY RIVER DOWNSTREAM YARRAWONGA WEIR" & chemical == "NO3"& duration == 17)) %>% 
+  filter(!(Stream_Name == "BARWON RIVER AT MUNGINDI" & chemical == "NO3"& duration == 4)) %>% 
+  filter(!(Stream_Name == "DARLING RIVER AT MENINDEE UPSTREAM WEIR 32" & chemical == "NO3"& duration == 13)) %>% 
+  pivot_wider(names_from = "chemical", values_from="duration") %>% 
+  mutate(long_si = case_when(DSi>=n_yrs ~ "yes",
+                             DSi<n_yrs ~ "no", 
+                             .default = NA),
+         long_n = case_when(NO3 >= n_yrs ~ "yes",
+                            NO3 < n_yrs ~ "no", 
+                            .default = NA),
+         long_p = case_when(P >=n_yrs ~ "yes",
+                            P <n_yrs ~ "no", 
+                            .default = NA),
+         long_si_n = case_when(DSi >= n_yrs & NO3 >= n_yrs ~ "yes", 
+                               DSi < n_yrs | NO3 < n_yrs ~ "no", 
+                               .default = NA),
+         long_si_p = case_when(DSi >= n_yrs &  P >=n_yrs ~ "yes", 
+                               DSi < n_yrs |  P < n_yrs ~ "no", 
+                               .default = NA),
+         long_all = case_when(DSi >= n_yrs & NO3 >= n_yrs & P >=n_yrs ~ "yes", 
+                              DSi < n_yrs | NO3 < n_yrs | P < n_yrs ~ "no", 
+                              .default = NA))
+
+## check for "hidden duplicates" 
+duration_dat_wide_coast %>%
+  # Group by the columns you are using to reshape the data
+  group_by(Stream_Name) %>% 
+  # Filter for groups that have more than one row
+  filter(n() > 1) %>% 
+  ungroup()
+
+
+yes_summary_coast <- duration_dat_wide_coast %>%
+  ungroup() %>% 
+  select(long_si:long_all) %>% 
+  summarise(across(starts_with("long_"), ~sum(. == "yes", na.rm = TRUE))) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "column",
+    values_to = "yes_count"
+  )
+
+yes_summary_coast
+
+long_streams_coast <- duration_dat_wide_coast %>% 
+  filter(long_si == "yes") %>% 
+  distinct(Stream_Name)
+
+## Select sites for analysis
+# all long term data - either selected here or from "find period overlaps"
+annual_dat_coast <- annual_dat_v1 %>% 
+  filter(Stream_Name %in% long_streams_coast$Stream_Name)
+
+annual_dat_coast %>% 
+  filter(chemical == "DSi") %>%
+  filter(FNConc_mgL <40) %>% 
+  ggplot(aes(Year,FNConc_mgL,col=Stream_Name))+
+  geom_point()+
+  theme_minimal()+
+  theme(legend.position="none",
+        axis.text.x=element_text(angle=90))+
+  geom_smooth(method="loess",se=FALSE)+
+  facet_grid(LTER~.)+
+  scale_y_continuous(breaks=seq(1970,2025,20))+
+  ylab("Flow-normalized DSi (mg/L)")
+
 
 # Analyze Seasonal trends ---------------------------------------------------------
 
